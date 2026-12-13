@@ -7,6 +7,7 @@
  */
 
 #include <cassert>
+#include <cmath>
 #include <cstring>
 #include <stdexcept>
 
@@ -607,6 +608,197 @@ void GHOST_SystemSDL::processPenEvent(const SDL_Event &sdl_event)
   }
 }
 
+void GHOST_SystemSDL::processTouchEvent(const SDL_Event &sdl_event)
+{
+  /* Touch input handling, tuned for tablet use without a keyboard and mouse:
+   * - One finger: emulated left mouse button, a tap is a click and a drag drags.
+   * - Two fingers: viewport navigation as a middle mouse button drag (orbit).
+   * - Two fingers moving apart or together: zoom, as mouse wheel events.
+   * SDL's own touch to mouse emulation is discarded (see the mouse event cases in
+   * #processEvent) so that gestures can be told apart reliably. */
+  TouchNavigationState &state = touch_navigation_state_;
+
+  GHOST_WindowSDL *window = findGhostWindow(SDL_GetWindowFromEvent(&sdl_event));
+  if (window == nullptr) {
+    return;
+  }
+
+  GHOST_Rect bounds;
+  window->getClientBounds(bounds);
+  const int32_t win_w = std::max(1, int32_t(bounds.getWidth()));
+  const int32_t win_h = std::max(1, int32_t(bounds.getHeight()));
+
+  const SDL_TouchFingerEvent &finger_event = sdl_event.tfinger;
+  const uint64_t event_ms = SDL_NS_TO_MS(finger_event.timestamp);
+  const int32_t px = int32_t(finger_event.x * float(win_w));
+  const int32_t py = int32_t(finger_event.y * float(win_h));
+
+  const bool is_down = sdl_event.type == SDL_EVENT_FINGER_DOWN;
+  const bool is_up = sdl_event.type == SDL_EVENT_FINGER_UP ||
+                     sdl_event.type == SDL_EVENT_FINGER_CANCELED;
+
+  /* Track the finger in a slot, keyed by its id. */
+  int slot = -1;
+  for (int i = 0; i < std::size(state.finger_ids); i++) {
+    if (is_down ? state.finger_ids[i] == 0 : state.finger_ids[i] == finger_event.fingerID) {
+      slot = i;
+      break;
+    }
+  }
+  if (slot < 0) {
+    return;
+  }
+
+  if (is_down) {
+    state.finger_ids[slot] = finger_event.fingerID;
+    state.num_fingers++;
+    if (state.num_fingers == 1) {
+      state.primary_active = true;
+      state.primary_id = finger_event.fingerID;
+      state.primary_drag = false;
+      state.primary_start[0] = px;
+      state.primary_start[1] = py;
+    }
+  }
+  else if (is_up) {
+    state.finger_ids[slot] = 0;
+    state.num_fingers = std::max(0, state.num_fingers - 1);
+  }
+  state.finger_pos[slot][0] = px;
+  state.finger_pos[slot][1] = py;
+
+  const bool is_primary_finger = finger_event.fingerID == state.primary_id;
+
+  /* Fewer than two fingers: single finger mouse emulation. */
+  if (state.num_fingers < 2) {
+    if (state.nav_active) {
+      state.nav_active = false;
+      state.pinch_distance = 0.0f;
+      state.pinch_accumulator = 0.0f;
+      pushEvent(std::make_unique<GHOST_EventButton>(event_ms,
+                                                    GHOST_kEventButtonUp,
+                                                    window,
+                                                    GHOST_kButtonMaskMiddle,
+                                                    GHOST_TABLET_DATA_NONE));
+    }
+
+    if (!is_primary_finger || !state.primary_active || is_down) {
+      if (is_primary_finger && state.primary_active) {
+        pushEvent(std::make_unique<GHOST_EventCursor>(
+            event_ms, GHOST_kEventCursorMove, window, px, py, GHOST_TABLET_DATA_NONE));
+      }
+      return;
+    }
+
+    if (is_up) {
+      /* Finish the gesture, a tap without dragging becomes a click. */
+      pushEvent(std::make_unique<GHOST_EventCursor>(
+          event_ms, GHOST_kEventCursorMove, window, px, py, GHOST_TABLET_DATA_NONE));
+      if (!state.primary_drag) {
+        pushEvent(std::make_unique<GHOST_EventButton>(event_ms,
+                                                      GHOST_kEventButtonDown,
+                                                      window,
+                                                      GHOST_kButtonMaskLeft,
+                                                      GHOST_TABLET_DATA_NONE));
+      }
+      pushEvent(std::make_unique<GHOST_EventButton>(event_ms,
+                                                    GHOST_kEventButtonUp,
+                                                    window,
+                                                    GHOST_kButtonMaskLeft,
+                                                    GHOST_TABLET_DATA_NONE));
+      state.primary_active = false;
+      state.primary_drag = false;
+      return;
+    }
+
+    /* Motion while a single finger is down. */
+    const int32_t dx = px - state.primary_start[0];
+    const int32_t dy = py - state.primary_start[1];
+    constexpr int32_t drag_threshold = 10;
+    if (!state.primary_drag && dx * dx + dy * dy > drag_threshold * drag_threshold) {
+      pushEvent(std::make_unique<GHOST_EventCursor>(
+          event_ms, GHOST_kEventCursorMove, window, px, py, GHOST_TABLET_DATA_NONE));
+      pushEvent(std::make_unique<GHOST_EventButton>(event_ms,
+                                                    GHOST_kEventButtonDown,
+                                                    window,
+                                                    GHOST_kButtonMaskLeft,
+                                                    GHOST_TABLET_DATA_NONE));
+      state.primary_drag = true;
+    }
+    else if (state.primary_drag) {
+      pushEvent(std::make_unique<GHOST_EventCursor>(
+          event_ms, GHOST_kEventCursorMove, window, px, py, GHOST_TABLET_DATA_NONE));
+    }
+    return;
+  }
+
+  /* Two or more fingers: navigation. Abandon any pending single finger gesture. */
+  if (state.primary_active) {
+    if (state.primary_drag) {
+      pushEvent(std::make_unique<GHOST_EventButton>(
+          event_ms, GHOST_kEventButtonUp, window, GHOST_kButtonMaskLeft, GHOST_TABLET_DATA_NONE));
+    }
+    state.primary_active = false;
+    state.primary_drag = false;
+    state.pinch_distance = 0.0f;
+    state.pinch_accumulator = 0.0f;
+  }
+
+  /* Find the first two active fingers. */
+  int first = -1, second = -1;
+  for (int i = 0; i < std::size(state.finger_ids) && (first < 0 || second < 0); i++) {
+    if (state.finger_ids[i] == 0) {
+      continue;
+    }
+    if (first < 0) {
+      first = i;
+    }
+    else {
+      second = i;
+    }
+  }
+  if (first < 0 || second < 0) {
+    return;
+  }
+
+  /* Midpoint and spread of the two fingers, in window pixels. */
+  const int32_t mid_x = int32_t(0.5f * (state.finger_pos[first][0] + state.finger_pos[second][0]));
+  const int32_t mid_y = int32_t(0.5f * (state.finger_pos[first][1] + state.finger_pos[second][1]));
+  const float dx = state.finger_pos[first][0] - state.finger_pos[second][0];
+  const float dy = state.finger_pos[first][1] - state.finger_pos[second][1];
+  const float distance = std::sqrt(dx * dx + dy * dy);
+
+  /* Pinch: accumulate the spread change, emit wheel ticks at a threshold. */
+  if (state.pinch_distance > 0.0f) {
+    state.pinch_accumulator += distance - state.pinch_distance;
+    constexpr float threshold = 32.0f;
+    if (state.pinch_accumulator >= threshold || state.pinch_accumulator <= -threshold) {
+      const int ticks = int(state.pinch_accumulator / threshold);
+      state.pinch_accumulator -= ticks * threshold;
+      pushEvent(std::make_unique<GHOST_EventWheel>(
+          event_ms, window, GHOST_kEventWheelAxisVertical, ticks));
+    }
+  }
+  state.pinch_distance = distance;
+
+  if (!state.nav_active) {
+    /* Begin the orbit: move the cursor to the gesture's midpoint, then grab it. */
+    state.nav_active = true;
+    pushEvent(std::make_unique<GHOST_EventCursor>(
+        event_ms, GHOST_kEventCursorMove, window, mid_x, mid_y, GHOST_TABLET_DATA_NONE));
+    pushEvent(std::make_unique<GHOST_EventButton>(event_ms,
+                                                  GHOST_kEventButtonDown,
+                                                  window,
+                                                  GHOST_kButtonMaskMiddle,
+                                                  GHOST_TABLET_DATA_NONE));
+  }
+  else if (sdl_event.type == SDL_EVENT_FINGER_MOTION) {
+    pushEvent(std::make_unique<GHOST_EventCursor>(
+        event_ms, GHOST_kEventCursorMove, window, mid_x, mid_y, GHOST_TABLET_DATA_NONE));
+  }
+}
+
+
 void GHOST_SystemSDL::processEvent(SDL_Event *sdl_event)
 {
   std::unique_ptr<GHOST_Event> g_event = nullptr;
@@ -674,6 +866,11 @@ void GHOST_SystemSDL::processEvent(SDL_Event *sdl_event)
     case SDL_EVENT_MOUSE_MOTION: {
       const SDL_MouseMotionEvent &sdl_sub_evt = sdl_event->motion;
       if (sdl_sub_evt.which == SDL_PEN_MOUSEID) {
+        break;
+      }
+      /* Touch input is handled by #processTouchEvent, ignore its emulated mouse events
+       * to have full control over tap, drag and multi finger gestures. */
+      if (sdl_sub_evt.which == SDL_TOUCH_MOUSEID) {
         break;
       }
       const uint64_t event_ms = SDL_NS_TO_MS(sdl_sub_evt.timestamp);
@@ -746,6 +943,10 @@ void GHOST_SystemSDL::processEvent(SDL_Event *sdl_event)
       if (sdl_sub_evt.which == SDL_PEN_MOUSEID) {
         break;
       }
+      /* See the mouse motion case: touch buttons are emulated in #processTouchEvent. */
+      if (sdl_sub_evt.which == SDL_TOUCH_MOUSEID) {
+        break;
+      }
       const uint64_t event_ms = SDL_NS_TO_MS(sdl_sub_evt.timestamp);
       GHOST_TButton gbmask = GHOST_kButtonMaskLeft;
       GHOST_TEventType type = sdl_sub_evt.down ? GHOST_kEventButtonDown : GHOST_kEventButtonUp;
@@ -804,6 +1005,12 @@ void GHOST_SystemSDL::processEvent(SDL_Event *sdl_event)
     case SDL_EVENT_PEN_BUTTON_UP:
     case SDL_EVENT_PEN_AXIS:
       processPenEvent(*sdl_event);
+      break;
+    case SDL_EVENT_FINGER_DOWN:
+    case SDL_EVENT_FINGER_MOTION:
+    case SDL_EVENT_FINGER_UP:
+    case SDL_EVENT_FINGER_CANCELED:
+      processTouchEvent(*sdl_event);
       break;
     case SDL_EVENT_KEY_DOWN:
     case SDL_EVENT_KEY_UP: {

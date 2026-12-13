@@ -86,8 +86,28 @@ class GHOST_SystemSDL : public GHOST_System {
 
   void processEvent(SDL_Event *sdl_event);
   void processPenEvent(const SDL_Event &sdl_event);
+  void processTouchEvent(const SDL_Event &sdl_event);
 
   GHOST_TabletData pen_tablet_data_ = {};
+
+  /** State for touch input: two-finger navigation (orbit with two fingers, pinch to zoom)
+   * and the single finger mouse emulation. Tracks the active touch slots so gestures can
+   * be recognized and translated into mouse button, cursor and wheel events. */
+  struct TouchNavigationState {
+    int num_fingers = 0;
+    SDL_FingerID finger_ids[10] = {};
+    /** Finger positions in window pixels. */
+    float finger_pos[10][2] = {};
+    bool nav_active = false;
+    float pinch_distance = 0.0f;
+    float pinch_accumulator = 0.0f;
+    /** Single finger gesture, used to emulate the left mouse button. */
+    bool primary_active = false;
+    bool primary_drag = false;
+    SDL_FingerID primary_id = 0;
+    float primary_start[2] = {};
+  };
+  TouchNavigationState touch_navigation_state_ = {};
 
   /** The vector of windows that need to be updated. */
   std::vector<GHOST_WindowSDL *> dirty_windows_;
