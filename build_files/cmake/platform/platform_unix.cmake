@@ -725,7 +725,9 @@ add_bundled_libraries(hiprt/lib)
 if(HAIKU)
   list(APPEND PLATFORM_LINKLIBS -lnetwork)
 elseif(ANDROID)
-  # Pass.
+  # bionic: GHOST, the GPU module and the SDL entry point log through liblog.
+  # Keep this explicit, dependency libraries are not guaranteed to pull it in.
+  list(APPEND PLATFORM_LINKLIBS -llog)
 else()
   list(APPEND PLATFORM_LINKLIBS -lutil -lc -lm)
 endif()

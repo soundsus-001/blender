@@ -1531,16 +1531,13 @@ UserDef *BKE_blendfile_userdef_from_defaults()
 
   /* Add-ons. */
   {
+    /* CAD build: only what a parametric modeling workflow actually uses. The
+     * animation, UV and asset-library add-ons are deliberately left out, and
+     * Cycles/glTF are not even compiled in this configuration. */
     const char *addons[] = {
-        "io_anim_bvh",
         "io_curve_svg",
-        "io_mesh_uv_layout",
         "io_scene_fbx",
-        "io_scene_gltf2",
-        "cycles",
-        "pose_library",
-        "bl_pkg",
-        "tablet_modeling",
+        "tablet_cad",
     };
     for (int i = 0; i < ARRAY_SIZE(addons); i++) {
       bAddon *addon = BKE_addon_new();

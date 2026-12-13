@@ -575,10 +575,8 @@ class TOPBAR_MT_render(Menu):
 
         can_render_seq = seq_scene and seq_scene.render.use_sequencer and strips
 
+        # CAD build: stills only, animation and audio are not part of the workflow.
         layout.operator("render.render", text="Render Image", icon='RENDER_STILL').use_viewport = True
-        props = layout.operator("render.render", text="Render Animation", icon='RENDER_ANIMATION')
-        props.animation = True
-        props.use_viewport = True
 
         layout.separator()
 
@@ -594,12 +592,7 @@ class TOPBAR_MT_render(Menu):
 
             layout.separator()
 
-        layout.operator("sound.mixdown", text="Render Audio...")
-
-        layout.separator()
-
         layout.operator("render.view_show", text="View Render")
-        layout.operator("render.play_rendered_anim", text="View Animation")
 
         layout.separator()
 
