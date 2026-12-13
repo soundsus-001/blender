@@ -438,9 +438,12 @@ static void push_undo_tiles(ImageData &image_data,
 
   for (int tile_x = tile_x_start; tile_x <= tile_x_end; tile_x++) {
     const int tile_index = tile_y * undo_tiles_x + tile_x;
-    std::atomic_ref<uint32_t> pushed(tile_pushed[tile_index]);
+    /* NOTE(android-port): `std::atomic_ref` is not provided by the Android NDK's
+     * libc++ (r28, LLVM 19), so the compiler builtins are used instead. They are
+     * semantically identical here. */
+    uint32_t &pushed = tile_pushed[tile_index];
     /* This atomic load is free on x86_64, and cheap on arm64. */
-    if (pushed.load(std::memory_order_acquire)) {
+    if (__atomic_load_n(&pushed, __ATOMIC_ACQUIRE)) {
       continue;
     }
     ImageUser tile_user = image_data.image_user_get();
@@ -448,7 +451,7 @@ static void push_undo_tiles(ImageData &image_data,
     PaintTileMap *undo_tiles = ED_image_paint_tile_map_get();
     ED_image_paint_tile_push(
         undo_tiles, image_data.image, &image_buffer, &tile_user, tile_x, tile_y, nullptr, nullptr);
-    pushed.store(1, std::memory_order_release);
+    __atomic_store_n(&pushed, 1, __ATOMIC_RELEASE);
   }
 }
 

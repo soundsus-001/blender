@@ -1897,7 +1897,14 @@ ScrArea *ED_screen_temp_space_open(
       if (WM_window_open_temp(C, title, space_type, dialog)) {
         return CTX_wm_area(C);
       }
-      break;
+      /* android-port: some platforms can never create a second window. Notably Android,
+       * where the SDL GHOST backend is limited to a single window (`SDL_CreateWindow`
+       * fails with "Android only supports one window"), which made every temporary space
+       * asking for its own window silently fail to open: the file browser
+       * (`File > Open`, `File > Save As`), Preferences and Project Setup.
+       * Fall back to a full-screen temporary space inside the current window, which works
+       * on every platform. */
+      [[fallthrough]];
     case USER_TEMP_SPACE_DISPLAY_FULLSCREEN: {
       bScreen *ctx_screen = CTX_wm_screen(C);
 

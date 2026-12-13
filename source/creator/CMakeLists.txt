@@ -337,6 +337,8 @@ if(WITH_PYTHON_MODULE)
 elseif(ANDROID)
   list(APPEND SRC
     creator_android.cc
+    creator_android_saf.cc
+    creator_android_saf_stub.cc
   )
   list(APPEND LIB
     bf::dependencies::optional::sdl
@@ -885,7 +887,7 @@ if(UNIX AND NOT APPLE)
   if(WITH_PYTHON AND WITH_PYTHON_INSTALL)
     # Install executable
     install(
-      PROGRAMS ${PYTHON_EXECUTABLE}
+      PROGRAMS ${PYTHON_EXECUTABLE_TARGET}
       DESTINATION ${TARGETDIR_VER}/python/bin
     )
 
@@ -1837,7 +1839,7 @@ elseif(APPLE)
 
     # Install Python executable.
     install(
-      PROGRAMS ${PYTHON_EXECUTABLE}
+      PROGRAMS ${PYTHON_EXECUTABLE_TARGET}
       DESTINATION ${TARGETDIR_VER}/python/bin
     )
 

@@ -1,0 +1,323 @@
+/* SPDX-FileCopyrightText: 2026 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup creator
+ *
+ * Storage Access Framework bridge for Android.
+ *
+ * Blender opens POSIX paths everywhere: BLI_file, the file browser, importers, exporters and the
+ * render output path all take a \c char* that goes straight to \c open(2). Android hands out
+ * \c content:// URIs, which those cannot use.
+ *
+ * The Java half (BlenderActivity.safPickOpen / safPickSave / safIsDone / safSaveDone /
+ * safHasSaveUri / safPublish) copies a picked document into \c filesDir/incoming/ and writes the
+ * real paths to \c filesDir/saf-manifest.txt. This file drives that from C and hands Blender a
+ * plain path, so nothing above this layer has to know Android exists.
+ *
+ * Results travel through the filesystem rather than JNI arrays on purpose: a multi-file selection
+ * of arbitrary size never has to be marshalled, and the JNI surface stays at six calls.
+ */
+
+#ifdef __ANDROID__
+
+#  include <SDL3/SDL.h>
+#  include <jni.h>
+#  include <sys/stat.h>
+
+#  include <cstdio>
+#  include <cstring>
+#  include <string>
+#  include <vector>
+
+#  include "creator_android_saf.hh"
+
+#  include "BLI_path_utils.hh"
+#  include "BLI_string.hh"
+
+namespace blender {
+
+/** Long enough for a user to browse, short enough that a stuck picker cannot wedge Blender. */
+static const int SAF_PICK_TIMEOUT_MS = 300000;
+/** How often the picker flag is polled. 250 ms keeps the UI feeling responsive. */
+static const int SAF_POLL_MS = 250;
+
+/** The Activity and the environment, both owned by SDL; do not release. */
+struct SafEnv {
+  JNIEnv *env = nullptr;
+  jobject activity = nullptr;
+
+  bool valid() const
+  {
+    return env != nullptr && activity != nullptr;
+  }
+};
+
+/** Fetch the JNI environment and the running Activity from SDL. */
+static SafEnv saf_env()
+{
+  SafEnv e;
+  e.env = static_cast<JNIEnv *>(SDL_GetAndroidJNIEnv());
+  e.activity = static_cast<jobject>(SDL_GetAndroidActivity());
+  return e;
+}
+
+/** Milliseconds since an arbitrary point; only differences are used. */
+static long long saf_now_ms()
+{
+  return static_cast<long long>(SDL_GetTicks());
+}
+
+/**
+ * Call a no-argument method on the Activity.
+ * Returns false when the lookup or the call fails, and clears the pending exception so a missing
+ * method cannot leave the JVM in a throwing state that breaks the next call.
+ */
+static bool saf_call_void(JNIEnv *env, jobject activity, const char *name)
+{
+  jclass cls = env->GetObjectClass(activity);
+  if (cls == nullptr) {
+    return false;
+  }
+  jmethodID mid = env->GetMethodID(cls, name, "()V");
+  env->DeleteLocalRef(cls);
+  if (mid == nullptr) {
+    env->ExceptionClear();
+    fprintf(stderr, "SAF: no method %s()V on the activity\n", name);
+    return false;
+  }
+  env->CallVoidMethod(activity, mid);
+  if (env->ExceptionCheck()) {
+    env->ExceptionDescribe();
+    env->ExceptionClear();
+    return false;
+  }
+  return true;
+}
+
+/** Call a boolean no-argument method; false on any failure. */
+static bool saf_call_bool(JNIEnv *env, jobject activity, const char *name)
+{
+  jclass cls = env->GetObjectClass(activity);
+  if (cls == nullptr) {
+    return false;
+  }
+  jmethodID mid = env->GetMethodID(cls, name, "()Z");
+  env->DeleteLocalRef(cls);
+  if (mid == nullptr) {
+    env->ExceptionClear();
+    fprintf(stderr, "SAF: no method %s()Z on the activity\n", name);
+    return false;
+  }
+  jboolean result = env->CallBooleanMethod(activity, mid);
+  if (env->ExceptionCheck()) {
+    env->ExceptionDescribe();
+    env->ExceptionClear();
+    return false;
+  }
+  return result == JNI_TRUE;
+}
+
+/** Poll \a flag until it is true or the timeout expires. */
+static bool saf_wait_for(JNIEnv *env, jobject activity, const char *flag)
+{
+  const long long deadline = saf_now_ms() + SAF_PICK_TIMEOUT_MS;
+  while (saf_now_ms() < deadline) {
+    if (saf_call_bool(env, activity, flag)) {
+      return true;
+    }
+    SDL_Delay(SAF_POLL_MS);
+  }
+  fprintf(stderr, "SAF: %s did not become true within %d ms\n", flag, SAF_PICK_TIMEOUT_MS);
+  return false;
+}
+
+/** \return the app's private data directory, which is where Java writes its manifest. */
+static std::string saf_files_dir()
+{
+  /* SDL_GetAndroidInternalStoragePath is getFilesDir(), which is exactly where the Java half
+   * writes saf-manifest.txt. (Checked against SDL_system.h: the external one is a different
+   * function, SDL_GetAndroidExternalStoragePath, and needs a permission.) */
+  const char *path = SDL_GetAndroidInternalStoragePath();
+  return path != nullptr ? std::string(path) : std::string();
+}
+
+/**
+ * Run the open picker and return the real paths the user chose.
+ *
+ * The returned paths point inside \c filesDir/incoming/ -- the documents were copied there by the
+ * Java side, so callers can treat them as ordinary files that will outlive the URI grant.
+ */
+std::vector<std::string> android_saf_pick_open()
+{
+  SafEnv e = saf_env();
+  if (!e.valid()) {
+    fprintf(stderr, "SAF: no JNI environment or activity; cannot open the picker\n");
+    return {};
+  }
+  if (!saf_call_void(e.env, e.activity, "safPickOpen")) {
+    return {};
+  }
+  if (!saf_wait_for(e.env, e.activity, "safIsDone")) {
+    return {};
+  }
+
+  std::vector<std::string> paths;
+  const std::string manifest = saf_files_dir() + "/saf-manifest.txt";
+  FILE *fp = fopen(manifest.c_str(), "r");
+  if (fp == nullptr) {
+    fprintf(stderr, "SAF: no manifest at %s (nothing was picked)\n", manifest.c_str());
+    return paths;
+  }
+  char line[4096];
+  while (fgets(line, sizeof(line), fp) != nullptr) {
+    size_t len = strlen(line);
+    while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) {
+      line[--len] = '\0';
+    }
+    if (len > 0) {
+      paths.emplace_back(line);
+    }
+  }
+  fclose(fp);
+  return paths;
+}
+
+/**
+ * Ask where a finished file should land.
+ *
+ * \param suggested_name: shown to the user as the default file name.
+ * \return true when a destination was chosen; \ref android_saf_publish then spends it.
+ */
+bool android_saf_pick_save(const char *suggested_name)
+{
+  SafEnv e = saf_env();
+  if (!e.valid()) {
+    fprintf(stderr, "SAF: no JNI environment or activity; cannot open the save picker\n");
+    return false;
+  }
+
+  jclass cls = e.env->GetObjectClass(e.activity);
+  if (cls == nullptr) {
+    return false;
+  }
+  jmethodID mid = e.env->GetMethodID(cls, "safPickSave", "(Ljava/lang/String;)V");
+  e.env->DeleteLocalRef(cls);
+  if (mid == nullptr) {
+    e.env->ExceptionClear();
+    fprintf(stderr, "SAF: no method safPickSave(String)V on the activity\n");
+    return false;
+  }
+  jstring jname = e.env->NewStringUTF(suggested_name != nullptr ? suggested_name : "export");
+  e.env->CallVoidMethod(e.activity, mid, jname);
+  e.env->DeleteLocalRef(jname);
+  if (e.env->ExceptionCheck()) {
+    e.env->ExceptionDescribe();
+    e.env->ExceptionClear();
+    return false;
+  }
+
+  if (!saf_wait_for(e.env, e.activity, "safSaveDone")) {
+    return false;
+  }
+  return saf_call_bool(e.env, e.activity, "safHasSaveUri");
+}
+
+/**
+ * Copy a finished file to the destination the save picker returned.
+ *
+ * \param path: an ordinary POSIX path Blender just wrote.
+ * \return true when the bytes were delivered.
+ */
+bool android_saf_publish(const char *path)
+{
+  SafEnv e = saf_env();
+  if (!e.valid() || path == nullptr) {
+    return false;
+  }
+
+  jclass cls = e.env->GetObjectClass(e.activity);
+  if (cls == nullptr) {
+    return false;
+  }
+  jmethodID mid = e.env->GetMethodID(cls, "safPublish", "(Ljava/lang/String;)Z");
+  e.env->DeleteLocalRef(cls);
+  if (mid == nullptr) {
+    e.env->ExceptionClear();
+    fprintf(stderr, "SAF: no method safPublish(String)Z on the activity\n");
+    return false;
+  }
+  jstring jpath = e.env->NewStringUTF(path);
+  jboolean ok = e.env->CallBooleanMethod(e.activity, mid, jpath);
+  e.env->DeleteLocalRef(jpath);
+  if (e.env->ExceptionCheck()) {
+    e.env->ExceptionDescribe();
+    e.env->ExceptionClear();
+    return false;
+  }
+  return ok == JNI_TRUE;
+}
+
+/**
+ * Real path inside \c filesDir/export that a save should be written to first.
+ *
+ * Only the base name of \a suggested_name is kept: the picker's job is to choose the directory,
+ * and a suggested name that happens to contain slashes must not escape the export directory.
+ */
+std::string android_saf_export_path(const char *suggested_name)
+{
+  const std::string files_dir = saf_files_dir();
+  if (files_dir.empty()) {
+    return {};
+  }
+  const std::string export_dir = files_dir + "/export";
+  mkdir(export_dir.c_str(), 0770);
+
+  std::string name = suggested_name != nullptr ? suggested_name : "";
+  const size_t slash = name.find_last_of('/');
+  if (slash != std::string::npos) {
+    name = name.substr(slash + 1);
+  }
+  if (name.empty()) {
+    name = "untitled.blend";
+  }
+  return export_dir + "/" + name;
+}
+
+/**
+ * Wait until the scratch file stops growing, then hand it to the Java half for the URI copy.
+ *
+ * Blender writes the file synchronously before this runs, so the wait is normally one iteration;
+ * it exists so the two-stage save cannot publish a partially written file if a future save path
+ * ever becomes asynchronous.
+ */
+bool android_saf_finish_save(const char *path)
+{
+  if (path == nullptr) {
+    return false;
+  }
+  const long long deadline = saf_now_ms() + 30000;
+  long long last_size = -1;
+  long long stable_ms = 0;
+  while (saf_now_ms() < deadline) {
+    struct stat st;
+    const long long size = (stat(path, &st) == 0) ? static_cast<long long>(st.st_size) : -1;
+    if (size > 0 && size == last_size) {
+      stable_ms += SAF_POLL_MS;
+      if (stable_ms >= 1500) {
+        break;
+      }
+    }
+    else {
+      stable_ms = 0;
+      last_size = size;
+    }
+    SDL_Delay(SAF_POLL_MS);
+  }
+  return android_saf_publish(path);
+}
+
+}  // namespace blender
+
+#endif /* __ANDROID__ */

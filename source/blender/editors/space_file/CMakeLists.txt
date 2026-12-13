@@ -14,6 +14,14 @@ set(INC
 set(INC_SYS
 )
 
+if(ANDROID)
+  # The SAF bridge is built next to the Android entry point (source/creator) but is
+  # called from the file browser, and that directory is on no editor include path.
+  list(APPEND INC
+    ${CMAKE_SOURCE_DIR}/source/creator
+  )
+endif()
+
 set(SRC
   asset_catalog_tree_view.cc
   file_banner.cc

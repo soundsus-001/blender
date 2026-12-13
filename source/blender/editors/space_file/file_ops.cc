@@ -15,6 +15,12 @@
 #include "BLI_string_utf8.hh"
 #include "BLI_utildefines.hh"
 
+#ifdef __ANDROID__
+#  include "creator_android_saf.hh"
+#  include <string>
+#  include <vector>
+#endif
+
 #include "BKE_appdir.hh"
 #include "BKE_blendfile.hh"
 #include "BKE_context.hh"
@@ -599,6 +605,41 @@ static wmOperatorStatus file_select_exec(bContext *C, wmOperator *op)
   if (!ED_fileselect_layout_is_inside_pt(sfile->layout, &region->v2d, rect.xmin, rect.ymin)) {
     return OPERATOR_CANCELLED | OPERATOR_PASS_THROUGH;
   }
+
+#ifdef __ANDROID__
+  /* android-port: Android hands out content:// URIs, which no Blender file consumer can open().
+   * The SAF bridge copies a picked document into the app's private storage and writes the real
+   * paths to a manifest, so navigating the browser there keeps every downstream consumer on an
+   * ordinary POSIX path. Only the opening gesture is diverted -- plain clicks still select, and
+   * save dialogs are skipped because File > Save As has its own document picker. */
+  if (do_diropen &&
+      (sfile->op == nullptr ||
+       (!STREQ(sfile->op->type->idname, "WM_OT_save_as_mainfile") &&
+        !STREQ(sfile->op->type->idname, "WM_OT_save_mainfile"))))
+  {
+    std::vector<std::string> picked = blender::android_saf_pick_open();
+    if (!picked.empty()) {
+      FileSelectParams *fparams = ED_fileselect_get_active_params(sfile);
+      if (fparams != nullptr) {
+        const char *basename = BLI_path_basename(picked[0].c_str());
+        BLI_path_split_dir_part(picked[0].c_str(), fparams->dir, sizeof(fparams->dir));
+        STRNCPY(fparams->file, basename != nullptr ? basename : "");
+        ED_file_change_dir(C);
+        filelist_files_ensure(sfile->files);
+        const int found = filelist_file_find_path(sfile->files, fparams->file);
+        if (found >= 0) {
+          fparams->highlight_file = found;
+          fparams->active_file = found;
+          filelist_entry_select_index_set(
+              sfile->files, found, FILE_SEL_ADD, FILE_SEL_SELECTED, CHECK_ALL);
+          fileselect_file_set(C, sfile, found);
+        }
+        WM_event_add_notifier(C, NC_SPACE | ND_SPACE_FILE_LIST, nullptr);
+        return OPERATOR_FINISHED;
+      }
+    }
+  }
+#endif
 
   if (extend || fill) {
     wait_to_deselect_others = false;

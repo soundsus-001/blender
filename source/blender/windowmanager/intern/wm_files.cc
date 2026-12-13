@@ -49,6 +49,12 @@
 #include "BLI_utildefines.hh"
 #include BLI_SYSTEM_PID_H
 
+#ifdef __ANDROID__
+#  include "creator_android_saf.hh"
+#  include <string>
+#  include <vector>
+#endif
+
 #include "BLO_core_blend_header.hh"
 #include "BLO_core_file_reader.hh"
 #include "BLO_readfile.hh"
@@ -3258,9 +3264,23 @@ static wmOperatorStatus wm_open_mainfile__select_file_path_exec(bContext *C, wmO
   UNUSED_VARS(use_scripts_autoexec_check); /* The user can set this in the UI. */
   op->customdata = nullptr;
 
+#ifdef __ANDROID__
+  /* android-port: the system document picker replaces Blender's own browser. The SAF bridge
+   * copies the picked document into app-private storage and returns a real POSIX path, which the
+   * rest of the open path consumes unchanged. */
+  {
+    std::vector<std::string> picked = blender::android_saf_pick_open();
+    if (picked.empty()) {
+      return OPERATOR_CANCELLED;
+    }
+    RNA_string_set(op->ptr, "filepath", picked[0].c_str());
+    return wm_open_mainfile_dispatch(C, op);
+  }
+#else
   WM_event_add_fileselect(C, op);
 
   return OPERATOR_RUNNING_MODAL;
+#endif
 }
 
 static wmOperatorStatus wm_open_mainfile__open(bContext *C, wmOperator *op)
@@ -3959,6 +3979,8 @@ static void save_set_filepath(bContext *C, wmOperator *op)
   }
 }
 
+static wmOperatorStatus wm_save_as_mainfile_exec(bContext *C, wmOperator *op);
+
 static wmOperatorStatus wm_save_as_mainfile_invoke(bContext *C,
                                                    wmOperator *op,
                                                    const wmEvent * /*event*/)
@@ -3981,6 +4003,15 @@ static wmOperatorStatus wm_save_as_mainfile_invoke(bContext *C,
   if (!RNA_property_is_set(op->ptr, prop)) {
     RNA_property_boolean_set(op->ptr, prop, (U.flag & USER_RELPATHS));
   }
+
+#ifdef __ANDROID__
+  /* android-port: there is no point opening Blender's own browser here -- the user has to pick the
+   * destination through the system document picker anyway -- so go straight to the save flow,
+   * which raises the picker and writes into the app's export directory first. */
+  if (!G.background) {
+    return wm_save_as_mainfile_exec(C, op);
+  }
+#endif
 
   WM_event_add_fileselect(C, op);
 
@@ -4035,6 +4066,28 @@ static wmOperatorStatus wm_save_as_mainfile_exec(bContext *C, wmOperator *op)
     STRNCPY(filepath, BKE_main_blendfile_path(bmain));
   }
 
+#ifdef __ANDROID__
+  /* android-port: two-stage save. The system picker chooses the document URI, Blender writes an
+   * ordinary file into filesDir/export, and the bridge then streams that file to the URI. Keeping
+   * the write POSIX-side is what lets every save code path (versioning, thumbnails, relative path
+   * remapping) keep working unchanged. */
+  std::string saf_save_name;
+  std::string saf_save_scratch;
+  if (is_save_as && !G.background) {
+    const char *suggested = BLI_path_basename(filepath);
+    saf_save_name = (suggested != nullptr && suggested[0] != '\0') ? suggested : "untitled.blend";
+    if (!blender::android_saf_pick_save(saf_save_name.c_str())) {
+      return OPERATOR_CANCELLED;
+    }
+    saf_save_scratch = blender::android_saf_export_path(saf_save_name.c_str());
+    if (saf_save_scratch.empty()) {
+      BKE_report(op->reports, RPT_ERROR, "Could not create the export directory");
+      return OPERATOR_CANCELLED;
+    }
+    STRNCPY(filepath, saf_save_scratch.c_str());
+  }
+#endif
+
   if (filepath[0] == '\0') {
     BKE_report(op->reports,
                RPT_ERROR,
@@ -4086,6 +4139,15 @@ static wmOperatorStatus wm_save_as_mainfile_exec(bContext *C, wmOperator *op)
   if (success == false) {
     return OPERATOR_CANCELLED;
   }
+
+#ifdef __ANDROID__
+  if (!saf_save_scratch.empty()) {
+    if (!blender::android_saf_finish_save(saf_save_scratch.c_str())) {
+      BKE_report(op->reports, RPT_ERROR, "Could not write the file to the selected document");
+      return OPERATOR_CANCELLED;
+    }
+  }
+#endif
 
   const char *filename = BLI_path_basename(filepath);
 

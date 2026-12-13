@@ -16,6 +16,15 @@ set(INC
   # RNA_prototypes.hh
   ${CMAKE_BINARY_DIR}/source/blender/makesrna
 )
+
+if(ANDROID)
+  # The SAF bridge is built next to the Android entry point (source/creator) but is
+  # called from the window manager's file operators.
+  list(APPEND INC
+    ${CMAKE_SOURCE_DIR}/source/creator
+  )
+endif()
+
 set(INC_SYS
 )
 

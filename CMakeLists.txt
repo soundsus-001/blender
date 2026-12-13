@@ -2509,6 +2509,12 @@ include(build_files/cmake/host_tools.cmake)
 
 set(HOST_LIBDIR ${LIBDIR})
 
+# The Python interpreter shipped with the portable install, i.e. the *target* one.
+# `PYTHON_EXECUTABLE` is overridden to the *host* interpreter below when cross-compiling
+# (build-time tools have to run on the host), so install rules that ship the interpreter
+# into the install tree must use this variable instead.
+set(PYTHON_EXECUTABLE_TARGET ${PYTHON_EXECUTABLE})
+
 if(CMAKE_CROSSCOMPILING)
   # When cross-compiling, certain tools (like Python) need to be accessed from
   # the *host* pre-compiled libraries to then be executed.
@@ -2565,6 +2571,14 @@ if(CMAKE_CROSSCOMPILING)
   else()
     file(GLOB PYTHON_EXECUTABLE "${HOST_LIBDIR}/python/bin/python3.*")
   endif()
+
+  # Keep the target interpreter for the install rules, `PYTHON_EXECUTABLE` is the host
+  # one from here on.
+  file(GLOB _python_executable_target "${LIBDIR}/python/bin/python3.*")
+  if(_python_executable_target)
+    list(POP_BACK _python_executable_target PYTHON_EXECUTABLE_TARGET)
+  endif()
+  unset(_python_executable_target)
 endif()
 
 

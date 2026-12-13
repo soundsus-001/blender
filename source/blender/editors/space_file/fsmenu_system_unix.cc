@@ -49,6 +49,10 @@ struct FSMenu;
  * Generic Unix, Use XDG when available, otherwise fall back to the home directory.
  * \{ */
 
+#ifndef __ANDROID__
+/* android-port: Android has no XDG user directories, `fsmenu_read_system` adds the shared
+ * storage locations directly instead. */
+
 /**
  * Look for `user-dirs.dirs`, where localized or custom user folders are defined,
  * and store their paths in a GHash.
@@ -145,6 +149,8 @@ static void fsmenu_xdg_insert_entry(GHash *xdg_map,
       fsmenu, FS_CATEGORY_SYSTEM_BOOKMARKS, xdg_path, default_path, icon, FS_INSERT_LAST);
 }
 
+#endif /* !__ANDROID__ */
+
 /** \} */
 
 void fsmenu_read_system(FSMenu *fsmenu, int read_bookmarks)
@@ -155,6 +161,40 @@ void fsmenu_read_system(FSMenu *fsmenu, int read_bookmarks)
     fsmenu_insert_entry(
         fsmenu, FS_CATEGORY_SYSTEM_BOOKMARKS, home, N_("Home"), ICON_HOME, FS_INSERT_LAST);
 
+#ifdef __ANDROID__
+    /* android-port: Android has no XDG user directories, and the `$HOME` sub-directories
+     * that would be listed below are inside the app private data directory (invisible to
+     * the user). The emulated shared storage is what users expect to browse, and only
+     * `/storage/emulated/0` (and paths below it) can actually be listed: the FUSE mount
+     * points reported by `/proc/mounts` (`/storage/emulated`, `/mnt/user/0/emulated`, ...)
+     * fail with `ENOENT` when opened. Add the user facing locations explicitly. */
+    {
+      static const struct {
+        const char *path;
+        const char *name;
+        BIFIconID icon;
+      } android_shared_items[] = {
+          {"/storage/emulated/0", N_("Internal Storage"), ICON_DISK_DRIVE},
+          {"/storage/emulated/0/Download", N_("Downloads"), ICON_IMPORT},
+          {"/storage/emulated/0/Documents", N_("Documents"), ICON_DOCUMENTS},
+          {"/storage/emulated/0/Pictures", N_("Pictures"), ICON_FILE_IMAGE},
+          {"/storage/emulated/0/DCIM", N_("Camera"), ICON_FILE_IMAGE},
+          {"/storage/emulated/0/Movies", N_("Movies"), ICON_FILE_MOVIE},
+          {"/storage/emulated/0/Music", N_("Music"), ICON_FILE_SOUND},
+      };
+
+      for (int i = 0; i < ARRAY_SIZE(android_shared_items); i++) {
+        if (BLI_is_dir(android_shared_items[i].path)) {
+          fsmenu_insert_entry(fsmenu,
+                              FS_CATEGORY_SYSTEM_BOOKMARKS,
+                              android_shared_items[i].path,
+                              android_shared_items[i].name,
+                              android_shared_items[i].icon,
+                              FS_INSERT_LAST);
+        }
+      }
+    }
+#else
     /* Follow the XDG spec, check if these are available. */
     GHash *xdg_map = fsmenu_xdg_user_dirs_parse(home);
 
@@ -177,12 +217,15 @@ void fsmenu_read_system(FSMenu *fsmenu, int read_bookmarks)
     }
 
     fsmenu_xdg_user_dirs_free(xdg_map);
+#endif
   }
 
   {
     bool found = false;
-#ifdef __linux__
-    /* loop over mount points */
+#if defined(__linux__) && !defined(__ANDROID__)
+    /* android-port: skipped on Android - `/proc/mounts` there lists many entries that are
+     * not browsable (the FUSE shared-storage mount points among them), which only clutters
+     * the sidebar. The shared-storage roots are added above instead. */
     mntent *mnt;
     FILE *fp;
 
